@@ -5,6 +5,7 @@ Run with:  python3 -m unittest discover -s tests -v
 
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -335,6 +336,123 @@ class PackTests(unittest.TestCase):
                 P.verify_bundle(out)
 
 
+class BundleDuplicateNameTests(unittest.TestCase):
+    """Regression: modules/sections that share names must verify per section.
+
+    The release flow uploads module_big.o and module_b.o both as patch.o,
+    widens the data window, packs, and re-imports: every section must be
+    checked against its own vaddr/digest, identified by module ordinal.
+    """
+
+    def _pack(self, sids, names, host=None):
+        mods = []
+        for i, (sid, name) in enumerate(zip(sids, names)):
+            info = SAMPLES[sid]
+            mods.append(E.load_module(info["path"], "up:%d" % i, name))
+        result = L.link(mods, host or HOST)
+        self.assertTrue(result["ok"], result["errors"])
+        reg = {m.module_id: {"path": m.path} for m in mods}
+        td = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, td, True)
+        out = os.path.join(td, "bundle.o")
+        P.pack_bundle(result, {}, out, reg)
+        return result, out
+
+    def test_duplicate_module_names_round_trip(self):
+        host = dict(HOST)
+        host["data"] = (0xFFFFFFFF82000000, 0xFFFFFFFF8C000000)  # widened window
+        _, out = self._pack(["big", "valid-b"], ["patch.o", "patch.o"], host)
+        report = P.verify_bundle(out)
+        self.assertTrue(report["ok"], report["mismatches"])
+        texts = [r for r in report["sections"] if r["section"] == ".text"]
+        self.assertEqual(len(texts), 2)
+        self.assertTrue(all(r["match"] for r in report["sections"]))
+        # sections are attributed to module ordinals, not just names
+        self.assertEqual(
+            [r["module_index"] for r in report["sections"]], [0, 0, 1, 1, 1]
+        )
+
+    def test_tampered_second_module_section_identifies_module(self):
+        host = dict(HOST)
+        host["data"] = (0xFFFFFFFF82000000, 0xFFFFFFFF8C000000)
+        _, out = self._pack(["big", "valid-b"], ["patch.o", "patch.o"], host)
+        plan, sections, r = P.read_bundle(out)
+        target = [s for s in sections if s.name == ".gsb.sec.4"][0]  # 2nd .text
+        r.close()
+        with open(out, "r+b") as fh:
+            fh.seek(target.offset)
+            b = fh.read(1)
+            fh.seek(target.offset)
+            fh.write(bytes([b[0] ^ 0xFF]))
+        report = P.verify_bundle(out)
+        self.assertFalse(report["ok"])
+        mm = report["mismatches"][0]
+        self.assertEqual(mm["module_index"], 1)
+        self.assertEqual(mm["module_ordinal"], 2)
+        self.assertEqual(mm["section"], ".text")
+        self.assertIn("#2", mm["reason"])
+
+    def test_nobits_shaddr_tamper_rejected(self):
+        _, out = self._pack(["valid-b"], ["module_b.o"])
+        plan, sections, r = P.read_bundle(out)
+        bss = [s for s in sections if s.type == E.SHT_NOBITS][0]
+        r.close()
+        with open(out, "r+b") as fh:
+            fh.seek(bss.header_offset + 16)  # sh_addr
+            fh.write(struct.pack("<Q", bss.addr + 0x1000))
+        report = P.verify_bundle(out)
+        self.assertFalse(report["ok"])
+        mm = report["mismatches"][0]
+        self.assertEqual(mm["module_index"], 0)
+        self.assertEqual(mm["section"], ".bss")
+        self.assertIn("#1", mm["reason"])
+
+    def test_abs_symbol_vaddr_tamper_rejected(self):
+        _, out = self._pack(["valid-b"], ["module_b.o"])
+        plan, sections, r = P.read_bundle(out)
+        symtab = [s for s in sections if s.type == E.SHT_SYMTAB][0]
+        strtab = sections[symtab.link]
+        r.close()
+        with open(out, "r+b") as fh:
+            data = fh.read()
+            patched = False
+            for i in range(symtab.size // E.SYM_SIZE):
+                base = symtab.offset + i * E.SYM_SIZE
+                st_name = struct.unpack_from("<I", data, base)[0]
+                nul = data.index(b"\x00", strtab.offset + st_name)
+                if data[strtab.offset + st_name:nul].decode() == "module_b.o::.bss":
+                    fh.seek(base + 8)  # st_value
+                    fh.write(struct.pack("<Q", 0xDEAD0000))
+                    patched = True
+                    break
+            self.assertTrue(patched)
+        report = P.verify_bundle(out)
+        self.assertFalse(report["ok"])
+        self.assertTrue(
+            any(m["section"] == ".bss" for m in report["mismatches"]),
+            report["mismatches"],
+        )
+
+    def test_legacy_bundle_without_signature_index(self):
+        """gsb-pack-v1 bundles exported before signatures recorded the
+        section index must still verify (paired by occurrence order)."""
+        _, out = self._pack(["valid-a", "valid-b"], ["patch.o", "patch.o"])
+        plan, sections, r = P.read_bundle(out)
+        plan_sec = [s for s in sections if s.name == ".gsb.plan"][0]
+        r.close()
+        for sig in plan["signatures"]:
+            sig.pop("index", None)
+        raw = json.dumps(plan, separators=(",", ":")).encode()
+        self.assertLessEqual(len(raw), plan_sec.size)
+        raw += b" " * (plan_sec.size - len(raw))  # JSON ignores trailing space
+        with open(out, "r+b") as fh:
+            fh.seek(plan_sec.offset)
+            fh.write(raw)
+        report = P.verify_bundle(out)
+        self.assertTrue(report["ok"], report["mismatches"])
+        self.assertEqual(len(report["sections"]), 6)
+
+
 class StreamingTests(unittest.TestCase):
     def _rss_kib(self):
         with open("/proc/self/statm") as fh:
@@ -510,8 +628,142 @@ class ServerTests(unittest.TestCase):
             report = json.loads(r.read())
         self.assertFalse(report["preflight_match"])
 
+    def test_same_name_modules_round_trip_and_tamper_detection(self):
+        """module_big.o and module_b.o uploaded both as patch.o must verify.
+
+        The second .text must be checked against the second module's plan
+        entry even though modules and sections share names.
+        """
+        host = {
+            "code": ["0xffffffff81000000", "0xffffffff82000000"],
+            "data": ["0xffffffff82000000", "0xffffffff8c000000"],  # widened window
+            "symbols": {},
+        }
+        ids = ["sample:big", "sample:valid-b"]
+        code, _, raw = self._post("/api/preflight", {"modules": ids, "host": host})
+        self.assertEqual(code, 200, raw[:300])
+        req = urllib.request.Request(
+            self.base + "/api/pack",
+            data=json.dumps({"modules": ids, "host": host}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=300) as r:
+            bundle = r.read()
+        code, _, raw = self._post_bundle_verify(bundle)
+        self.assertEqual(code, 200)
+        report = json.loads(raw)
+        self.assertTrue(report["ok"], report["mismatches"])
+        self.assertTrue(report["self_consistent"])
+        self.assertTrue(report["preflight_match"])
+        texts = [row for row in report["sections"] if row["section"] == ".text"]
+        self.assertEqual(len(texts), 2)
+        self.assertEqual([row["module_index"] for row in texts], [0, 1])
+        self.assertTrue(all(row["match"] for row in report["sections"]))
+
+    def test_failed_preflight_keeps_last_successful_baseline(self):
+        host = {
+            "code": ["0xffffffff81000000", "0xffffffff82000000"],
+            "data": ["0xffffffff82000000", "0xffffffff83000000"],
+            "symbols": {"host_memcpy": "0xffffffff81201000"},
+        }
+        ids = ["sample:valid-a", "sample:valid-b", "sample:valid-c"]
+        code, _, bundle = self._post("/api/pack", {"modules": ids, "host": host})
+        self.assertEqual(code, 200)
+        # a preflight that is rejected (bad ELF magic) returns 400 and must
+        # leave the last successful preflight in place
+        code, _, raw = self._post(
+            "/api/preflight", {"modules": ["sample:bad-magic"], "host": host}
+        )
+        self.assertEqual(code, 400)
+        self.assertFalse(json.loads(raw)["ok"])
+        # the bundle still verifies against the last *successful* preflight
+        code, _, raw = self._post_bundle_verify(bundle)
+        self.assertEqual(code, 200)
+        report = json.loads(raw)
+        self.assertTrue(report["ok"], report["mismatches"])
+        self.assertTrue(report["self_consistent"])
+        self.assertTrue(report["preflight_match"])
+        self.assertTrue(report["accepted"])
+
+    def test_verify_32mib_bundle_rss_raw_and_multipart(self):
+        """Re-importing a 32 MiB-section bundle must not grow RSS > 12 MiB."""
+        host = {
+            "code": ["0xffffffff81000000", "0xffffffff82000000"],
+            "data": ["0xffffffff82000000", "0xffffffff8c000000"],
+            "symbols": {},
+        }
+        code, _, bundle = self._post("/api/pack", {"modules": ["sample:big"], "host": host})
+        self.assertEqual(code, 200)
+        self.assertGreater(len(bundle), 32 * 1024 * 1024)
+        with urllib.request.urlopen(self.base + "/api/health", timeout=5) as r:
+            pid = json.loads(r.read())["pid"]
+
+        def hwm_kib():
+            with open("/proc/%d/status" % pid) as fh:
+                for line in fh:
+                    if line.startswith("VmHWM"):
+                        return int(line.split()[1])
+            raise RuntimeError("VmHWM not found")
+
+        before = hwm_kib()
+        code, _, raw = self._post_bundle_verify(bundle)
+        self.assertEqual(code, 200)
+        report = json.loads(raw)
+        self.assertTrue(report["ok"], report["mismatches"])
+        self.assertTrue(report["preflight_match"])
+        after_raw = hwm_kib()
+        self.assertLessEqual(
+            after_raw - before,
+            12 * 1024,
+            "raw verify grew server peak RSS by %d KiB" % (after_raw - before),
+        )
+
+        before = hwm_kib()
+        code, _, raw = self._post_bundle_verify_multipart(bundle)
+        self.assertEqual(code, 200)
+        report = json.loads(raw)
+        self.assertTrue(report["ok"], report["mismatches"])
+        self.assertTrue(report["preflight_match"])
+        after_mp = hwm_kib()
+        self.assertLessEqual(
+            after_mp - before,
+            12 * 1024,
+            "multipart verify grew server peak RSS by %d KiB" % (after_mp - before),
+        )
+
+    def _post_bundle_verify(self, bundle):
+        req = urllib.request.Request(
+            self.base + "/api/bundle/verify",
+            data=bundle,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return r.status, r.headers, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read()
+
+    def _post_bundle_verify_multipart(self, bundle):
+        boundary = "----gsbrssboundary"
+        body = (
+            ("--%s\r\nContent-Disposition: form-data; name=\"bundle\"; "
+             "filename=\"bundle.o\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+             % boundary).encode()
+            + bundle
+            + ("\r\n--%s--\r\n" % boundary).encode()
+        )
+        req = urllib.request.Request(
+            self.base + "/api/bundle/verify",
+            data=body,
+            headers={"Content-Type": "multipart/form-data; boundary=" + boundary},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return r.status, r.headers, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read()
+
     def test_slow_download_survives_config_change(self):
-        """A large bundle download keeps streaming while preflights run."""
         host = {
             "code": ["0xffffffff81000000", "0xffffffff82000000"],
             "data": ["0xffffffff82000000", "0xffffffff8c000000"],

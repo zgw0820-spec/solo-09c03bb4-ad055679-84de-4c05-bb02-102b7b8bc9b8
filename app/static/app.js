@@ -335,34 +335,51 @@ async function doBundleVerify(file) {
   fd.append("bundle", file);
   setStatus("重导入 bundle…", "");
   const r = await api("/api/bundle/verify", { method: "POST", body: fd });
+  // make sure the bundle tab is visible even before any preflight ran
+  $("#results").classList.remove("hidden");
+  document.querySelectorAll(".tabs button").forEach((b) => b.classList.remove("on"));
+  const tabBtn = document.querySelector('.tabs button[data-tab="bundle"]');
+  if (tabBtn) tabBtn.classList.add("on");
+  document.querySelectorAll(".tab").forEach((t) => t.classList.add("hidden"));
+  $("#tab-bundle").classList.remove("hidden");
+  const div = $("#bundle-body");
   if (!r.ok) {
     setStatus("bundle 校验失败: " + ((r.body.errors || [{}])[0].reason || r.status), "bad");
-    $("#bundle-body").innerHTML = '<span class="err-reason">' + ((r.body.errors || [{}])[0].reason || "失败") + "</span>";
+    div.innerHTML = '<span class="err-reason">' + ((r.body.errors || [{}])[0].reason || "失败") + "</span>";
     return;
   }
   const b = r.body;
-  const div = $("#bundle-body");
+  const selfOk = b.self_consistent !== undefined ? b.self_consistent : b.ok;
   div.innerHTML =
     '<div class="tabs-legend">' +
     '<span class="kv">格式 <b>' + b.format + "</b></span>" +
     '<span class="kv">模块 <b>' + (b.modules || []).length + "</b></span>" +
     '<span class="kv">比对节 <b>' + (b.sections || []).length + "</b></span>" +
-    '<span class="kv">bundle 自洽 <b class="' + (b.ok ? "match-ok" : "match-bad") + '">' +
-      (b.sections && b.sections.every((x) => x.match) ? "YES" : "NO") + "</b></span>" +
-    '<span class="kv">与预检一致 <b class="' +
+    '<span class="kv">包内自洽 <b class="' + (selfOk ? "match-ok" : "match-bad") + '">' +
+      (selfOk ? "YES" : "NO") + "</b></span>" +
+    '<span class="kv">与最近一次成功预检一致 <b class="' +
       (b.preflight_match === true ? "match-ok" : b.preflight_match === false ? "match-bad" : "") +
       '">' + (b.preflight_match === true ? "YES" : b.preflight_match === false ? "NO" : "—") +
       "</b></span>" +
     "</div>";
-  if (b.preflight_match === false) {
-    setStatus("bundle 与上次预检不一致（宿主/模块顺序/摘要不符）", "bad");
+  if ((b.mismatches || []).length) {
+    const ul = document.createElement("ul");
+    ul.className = "hint";
+    for (const m of b.mismatches) {
+      const li = document.createElement("li");
+      li.className = "err-reason";
+      li.textContent = m.reason || "";
+      ul.appendChild(li);
+    }
+    div.appendChild(ul);
   }
   const table = document.createElement("table");
-  table.innerHTML = "<thead><tr><th>模块</th><th>节</th><th>符号虚址</th><th>bundle 虚址</th><th>摘要一致</th></tr></thead><tbody></tbody>";
+  table.innerHTML = "<thead><tr><th>第几个模块</th><th>模块</th><th>节</th><th>计划虚址</th><th>bundle 虚址</th><th>摘要一致</th></tr></thead><tbody></tbody>";
   const tb = table.querySelector("tbody");
   for (const row of b.sections || []) {
     const tr = document.createElement("tr");
     const cells = [
+      [row.module_index === null || row.module_index === undefined ? "—" : "#" + (row.module_index + 1), false],
       [row.module, false],
       [row.section, false],
       [hex(row.vaddr), true],
@@ -379,7 +396,13 @@ async function doBundleVerify(file) {
     tb.appendChild(tr);
   }
   div.appendChild(table);
-  setStatus(b.ok ? "bundle 与预检一致" : "bundle 与预检不一致", b.ok ? "ok" : "bad");
+  if (!selfOk) {
+    setStatus("bundle 包内不自洽：" + (b.mismatches || []).length + " 处不符", "bad");
+  } else if (b.preflight_match === false) {
+    setStatus("bundle 自洽，但与最近一次成功预检不一致", "bad");
+  } else {
+    setStatus("bundle 校验通过", "ok");
+  }
 }
 
 function bind() {

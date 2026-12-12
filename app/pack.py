@@ -65,6 +65,7 @@ def build_plan(result):
                 "module": row["module"],
                 "module_id": row["module_id"],
                 "name": row["name"],
+                "index": row["index"],
                 "vaddr": row["vaddr"],
                 "size": row["size"],
                 "nobits": row["nobits"],
@@ -381,87 +382,285 @@ def verify_bundle(path):
         r.close()
 
 
+def _pair_signatures(placed, sigs):
+    """Pair every plan signature with its placed-section position.
+
+    Current plans record the section index inside the module, which is
+    unambiguous even when modules and sections share names.  Legacy
+    gsb-pack-v1 plans (exported before that field existed) are paired by
+    occurrence order within (module_id, name): both lists were emitted in
+    module order then section order, so the k-th signature with a given key
+    corresponds to the k-th placed section with the same key.
+    """
+    by_index = {}
+    by_name = {}
+    for pos, row in enumerate(placed):
+        by_index.setdefault((row.get("module_id"), row.get("index")), []).append(pos)
+        by_name.setdefault((row.get("module_id"), row.get("name")), []).append(pos)
+    used = set()
+    pairs = []
+    for sig in sigs:
+        pos = None
+        idx = sig.get("index")
+        if idx is not None:
+            for cand in by_index.get((sig.get("module_id"), idx), []):
+                if cand not in used:
+                    pos = cand
+                    break
+        if pos is None:
+            for cand in by_name.get((sig.get("module_id"), sig.get("name")), []):
+                if cand not in used:
+                    pos = cand
+                    break
+        if pos is not None:
+            used.add(pos)
+        pairs.append((sig, pos))
+    return pairs
+
+
+def _module_label(ordinals, sig):
+    """Human label 'module #N' (1-based) for a signature's module."""
+    mod_ord = ordinals.get(sig.get("module_id"))
+    if mod_ord is None:
+        return "module %r" % sig.get("module")
+    return "module #%d %r" % (mod_ord + 1, sig.get("module"))
+
+
 def _verify_bundle(plan, sections, r):
     by_index = {s.index: s for s in sections}
     placed = plan.get("sections", [])
     sigs = plan.get("signatures", [])
-    module_order = [m["id"] for m in plan.get("modules", [])]
-    # bundle section i corresponds to placed[i]
-    sec_index_for = {}
-    for i, row in enumerate(placed):
-        sec_index_for[(row["module_id"], row["index"])] = 2 + i
+    modules = plan.get("modules", [])
+    ordinals = {m.get("id"): i for i, m in enumerate(modules)}
+    pairs = _pair_signatures(placed, sigs)
     mismatches = []
     rows = []
-    if True:
-        for sig in sigs:
-            idx = sec_index_for.get((sig["module_id"], sig.get("index", -1)))
-            if idx is None:
-                # match by name+vaddr when index was not recorded
-                for i, row in enumerate(placed):
-                    if row["module"] == sig["module"] and row["name"] == sig["name"]:
-                        idx = 2 + i
-                        break
-            if idx is None or idx not in by_index:
-                mismatches.append(
-                    {
-                        "reason": "bundle is missing section %r of module %r"
-                        % (sig["name"], sig["module"]),
-                        "module": sig["module"],
-                        "section": sig["name"],
-                    }
-                )
-                continue
-            sec = by_index[idx]
-            digest = _patch_digest(r, sec, None)
-            ok = (
-                digest == sig["digest"]
-                and sec.size == sig["size"]
-                and (sig["nobits"] or sec.addr == sig["vaddr"])
+
+    def mismatch(sig, sec_index, reason):
+        mod_ord = ordinals.get(sig.get("module_id"))
+        mismatches.append(
+            {
+                "reason": reason,
+                "module": sig.get("module"),
+                "module_index": mod_ord,
+                "module_ordinal": None if mod_ord is None else mod_ord + 1,
+                "section": sig.get("name"),
+                "section_index": sec_index,
+                "kind": "bundle_mismatch",
+            }
+        )
+
+    # bundle section at shdr index 2 + i holds placed section i
+    gsb_secs = [s for s in sections if s.name.startswith(".gsb.sec.")]
+    if len(gsb_secs) != len(placed):
+        mismatches.append(
+            {
+                "reason": "bundle carries %d .gsb.sec.* sections but the plan "
+                "records %d placed sections" % (len(gsb_secs), len(placed)),
+                "module": None,
+                "module_index": None,
+                "module_ordinal": None,
+                "section": None,
+                "section_index": None,
+                "kind": "bundle_mismatch",
+            }
+        )
+
+    for sig, pos in pairs:
+        mod_ord = ordinals.get(sig.get("module_id"))
+        sec_index = sig.get("index")
+        if sec_index is None and pos is not None:
+            sec_index = placed[pos].get("index")
+        label = _module_label(ordinals, sig)
+        if pos is None:
+            mismatch(
+                sig,
+                sec_index,
+                "bundle is missing section %r of %s"
+                % (sig.get("name"), label),
             )
-            rows.append(
+            continue
+        idx = 2 + pos
+        sec = by_index.get(idx)
+        if sec is None:
+            mismatch(
+                sig,
+                sec_index,
+                "bundle is missing section %r of %s (expected at section "
+                "header %d)" % (sig.get("name"), label, idx),
+            )
+            continue
+        problems = []
+        if sec.is_nobits != bool(sig.get("nobits")):
+            problems.append(
+                "type changed (plan %s, bundle %s)"
+                % (
+                    "SHT_NOBITS" if sig.get("nobits") else "SHT_PROGBITS",
+                    "SHT_NOBITS" if sec.is_nobits else "SHT_PROGBITS",
+                )
+            )
+        if sec.size != sig.get("size"):
+            problems.append(
+                "size 0x%x != plan 0x%x" % (sec.size, sig.get("size") or 0)
+            )
+        # the recorded virtual address must match for *every* section,
+        # including SHT_NOBITS ones (their sh_addr is all they carry)
+        if sec.addr != sig.get("vaddr"):
+            problems.append(
+                "vaddr 0x%x != plan 0x%x" % (sec.addr, sig.get("vaddr") or 0)
+            )
+        digest = _patch_digest(r, sec, None)
+        if digest != sig.get("digest"):
+            problems.append("digest mismatch")
+        ok = not problems
+        rows.append(
+            {
+                "module": sig.get("module"),
+                "module_index": mod_ord,
+                "module_ordinal": None if mod_ord is None else mod_ord + 1,
+                "section": sig.get("name"),
+                "section_index": sec_index,
+                "vaddr": sig.get("vaddr"),
+                "bundle_vaddr": sec.addr,
+                "size": sig.get("size"),
+                "bundle_size": sec.size,
+                "digest": sig.get("digest"),
+                "bundle_digest": digest,
+                "match": ok,
+            }
+        )
+        for problem in problems:
+            mismatch(
+                sig,
+                sec_index,
+                "%s section %r (section index %s): %s"
+                % (label, sig.get("name"), sec_index, problem),
+            )
+
+    # --- .gsb.symtab: one SHN_ABS symbol per signed section, in plan order,
+    # followed by __host__<name> symbols.  Values must reproduce the plan.
+    symbols = []
+    symtab = None
+    for sec in sections:
+        if sec.type == E.SHT_SYMTAB:
+            symtab = sec
+            break
+    if symtab is not None:
+        symbols = _read_abs_symbols(r, sections, symtab)
+    sec_syms = []
+    host_syms = {}
+    for sym in symbols:
+        name = sym["name"]
+        if name.startswith("__host__"):
+            host_syms.setdefault(name[len("__host__"):], []).append(sym)
+        elif "::" in name:
+            sec_syms.append(sym)
+    if len(sec_syms) != len(sigs):
+        mismatches.append(
+            {
+                "reason": "bundle symbol table lists %d section symbols but "
+                "the plan records %d signed sections"
+                % (len(sec_syms), len(sigs)),
+                "module": None,
+                "module_index": None,
+                "module_ordinal": None,
+                "section": None,
+                "section_index": None,
+                "kind": "bundle_mismatch",
+            }
+        )
+    for sym, (sig, pos) in zip(sec_syms, pairs):
+        mod_ord = ordinals.get(sig.get("module_id"))
+        sec_index = sig.get("index")
+        if sec_index is None and pos is not None:
+            sec_index = placed[pos].get("index")
+        label = _module_label(ordinals, sig)
+        want_name = "%s::%s" % (sig.get("module"), sig.get("name"))
+        problems = []
+        if sym["name"] != want_name:
+            problems.append("symbol renamed to %r" % sym["name"])
+        if sym["vaddr"] != sig.get("vaddr"):
+            problems.append(
+                "symbol vaddr 0x%x != plan 0x%x"
+                % (sym["vaddr"], sig.get("vaddr") or 0)
+            )
+        if sym["size"] != sig.get("size"):
+            problems.append(
+                "symbol size 0x%x != plan 0x%x"
+                % (sym["size"], sig.get("size") or 0)
+            )
+        sym["module"] = sig.get("module")
+        sym["module_index"] = mod_ord
+        sym["section"] = sig.get("name")
+        sym["expected_vaddr"] = sig.get("vaddr")
+        sym["digest"] = sig.get("digest")
+        sym["match"] = not problems
+        for problem in problems:
+            mismatch(
+                sig,
+                sec_index,
+                "%s section %r (section index %s): %s"
+                % (label, sig.get("name"), sec_index, problem),
+            )
+    expected_host = {
+        str(k): int(v)
+        for k, v in (plan.get("host", {}).get("symbols") or {}).items()
+    }
+    for name, want in sorted(expected_host.items()):
+        got = host_syms.get(name)
+        if not got:
+            mismatches.append(
                 {
-                    "module": sig["module"],
-                    "section": sig["name"],
-                    "vaddr": sig["vaddr"],
-                    "bundle_vaddr": None if sig["nobits"] else sec.addr,
-                    "size": sig["size"],
-                    "digest": sig["digest"],
-                    "bundle_digest": digest,
-                    "match": ok,
+                    "reason": "host symbol %r is missing from the bundle "
+                    "symbol table" % name,
+                    "module": "<host>",
+                    "module_index": None,
+                    "module_ordinal": None,
+                    "section": None,
+                    "section_index": None,
+                    "kind": "bundle_mismatch",
                 }
             )
-            if not ok:
+            continue
+        for sym in got:
+            sym["expected_vaddr"] = want
+            sym["match"] = sym["vaddr"] == want
+            if not sym["match"]:
                 mismatches.append(
                     {
-                        "reason": "digest/address mismatch for %s::%s"
-                        % (sig["module"], sig["name"]),
-                        "module": sig["module"],
-                        "section": sig["name"],
+                        "reason": "host symbol %r vaddr 0x%x != plan 0x%x"
+                        % (name, sym["vaddr"], want),
+                        "module": "<host>",
+                        "module_index": None,
+                        "module_ordinal": None,
+                        "section": None,
+                        "section_index": None,
+                        "kind": "bundle_mismatch",
                     }
                 )
-    digest_by_key = {
-        (sig["module"], sig["name"]): sig["digest"] for sig in sigs
-    }
-    symbols = []
-    if by_index:
-        symtab = None
-        for sec in sections:
-            if sec.type == E.SHT_SYMTAB:
-                symtab = sec
-                break
-        if symtab is not None:
-            symbols = _read_abs_symbols(r, sections, symtab)
-    for sym in symbols:
-        if "::" in sym["name"] and not sym["name"].startswith("__host__"):
-            mod, secname = sym["name"].split("::", 1)
-            sym["section"] = secname
-            sym["digest"] = digest_by_key.get((mod, secname))
-            sym["match"] = sym["digest"] is not None
+    for name, syms in sorted(host_syms.items()):
+        if name not in expected_host:
+            for sym in syms:
+                sym["match"] = False
+            mismatches.append(
+                {
+                    "reason": "unexpected host symbol %r in the bundle "
+                    "symbol table" % name,
+                    "module": "<host>",
+                    "module_index": None,
+                    "module_ordinal": None,
+                    "section": None,
+                    "section_index": None,
+                    "kind": "bundle_mismatch",
+                }
+            )
+    ok = not mismatches
     return {
-        "ok": not mismatches,
+        "ok": ok,
+        "self_consistent": ok,
         "format": plan.get("format"),
         "host": plan.get("host"),
-        "modules": plan.get("modules", []),
+        "modules": modules,
         "symbols": symbols,
         "sections": rows,
         "mismatches": mismatches,

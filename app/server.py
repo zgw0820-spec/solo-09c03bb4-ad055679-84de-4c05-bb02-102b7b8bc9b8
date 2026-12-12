@@ -49,6 +49,10 @@ class State:
             }
             self.order.append(sid)
         self.last_result = None
+        # the most recent *successful* preflight; bundle verification is
+        # always compared against this baseline, even when a later
+        # preflight attempt was rejected (e.g. bad ELF magic).
+        self.last_success = None
 
     def module_info(self, mid):
         info = self.modules.get(mid)
@@ -69,6 +73,7 @@ class State:
         with self.lock:
             return {
                 "last_result": self.last_result,
+                "last_success": self.last_success,
                 "pack_failures": list(self.pack_failures),
                 "in_use": list(self.in_use),
             }
@@ -140,20 +145,139 @@ def parse_host(payload) -> dict:
     return out
 
 
-def _extract_multipart_file(raw, ctype):
-    import email
+class _PushbackReader:
+    """Minimal buffered reader with pushback, used by the multipart parser."""
 
-    msg = email.message_from_bytes(
-        b"Content-Type: " + ctype.encode("latin-1") + b"\r\n\r\n" + raw
-    )
-    if not msg.is_multipart():
-        raise ValueError("malformed multipart upload")
-    for part in msg.walk():
-        if part.get_filename():
-            payload = part.get_payload(decode=True)
-            if payload is None:
-                raise ValueError("multipart part could not be decoded")
-            return payload
+    def __init__(self, fh):
+        self.fh = fh
+        self.buf = b""
+
+    def read(self, n):
+        if self.buf:
+            if len(self.buf) >= n:
+                out, self.buf = self.buf[:n], self.buf[n:]
+                return out
+            out, self.buf = self.buf, b""
+            return out + self.fh.read(n - len(out))
+        return self.fh.read(n)
+
+
+def _multipart_boundary(ctype):
+    for part in ctype.split(";"):
+        part = part.strip()
+        if part.startswith("boundary="):
+            value = part[len("boundary="):].strip()
+            if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+                value = value[1:-1]
+            if value:
+                return value.encode("latin-1")
+    return None
+
+
+def _skip_to_delimiter(src, delim):
+    """Advance past the first delimiter line (any preamble is dropped)."""
+    pending = b""
+    while True:
+        idx = pending.find(delim)
+        if idx >= 0:
+            src.buf = pending[idx + len(delim):] + src.buf
+            return True
+        keep = len(delim) - 1
+        if len(pending) > keep:
+            pending = pending[-keep:]
+        data = src.read(E.CHUNK)
+        if not data:
+            return False
+        pending += data
+
+
+def _read_part_headers(src):
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = src.read(65536)
+        if not chunk:
+            raise ValueError("malformed multipart upload")
+        data += chunk
+        if len(data) > 1024 * 1024:
+            raise ValueError("multipart part headers too large")
+    head, rest = data.split(b"\r\n\r\n", 1)
+    src.buf = rest + src.buf
+    headers = {}
+    for line in head.split(b"\r\n"):
+        if b":" in line:
+            key, value = line.split(b":", 1)
+            headers[key.strip().lower().decode("latin-1")] = value.strip().decode(
+                "latin-1"
+            )
+    return headers
+
+
+def _stream_part_content(src, delim, dst):
+    """Copy one part's content (up to the CRLF+delimiter) into dst.
+
+    dst may be None to skip the part.  Returns True when the terminating
+    delimiter was found; bytes past it are pushed back onto src.  Only a
+    small tail of the stream is ever held in memory.
+    """
+    tail = b"\r\n" + delim
+    pending = b""
+    start = 0
+    while True:
+        idx = pending.find(tail, start)
+        if idx >= 0:
+            need = idx + len(tail) + 2
+            while len(pending) < need:
+                data = src.read(E.CHUNK)
+                if not data:
+                    break
+                pending += data
+            follow = pending[idx + len(tail): idx + len(tail) + 2]
+            if follow in (b"\r\n", b"--"):
+                if dst is not None:
+                    dst.write(pending[:idx])
+                src.buf = pending[idx + len(tail):] + src.buf
+                return True
+            start = idx + 2  # boundary-like bytes inside the content
+            continue
+        keep = len(tail) + 2
+        if len(pending) > keep:
+            cut = len(pending) - keep
+            if dst is not None:
+                dst.write(pending[:cut])
+            pending = pending[cut:]
+            start = 0
+        data = src.read(E.CHUNK)
+        if not data:
+            return False
+        pending += data
+
+
+def _extract_multipart_file(body_path, boundary, out_path):
+    """Stream the first file part of a multipart/form-data body to out_path.
+
+    The body stays on disk; only small chunks are held in memory, so a
+    bundle with a 32 MiB section does not move the process RSS.
+    """
+    delim = b"--" + boundary
+    with open(body_path, "rb") as raw:
+        src = _PushbackReader(raw)
+        if not _skip_to_delimiter(src, delim):
+            raise ValueError("malformed multipart upload")
+        while True:
+            marker = src.read(2)
+            if marker == b"--":
+                break  # closing delimiter, no more parts
+            if marker != b"\r\n":
+                raise ValueError("malformed multipart upload")
+            headers = _read_part_headers(src)
+            disposition = headers.get("content-disposition", "")
+            if "filename=" in disposition:
+                with open(out_path, "wb") as dst:
+                    if not _stream_part_content(src, delim, dst):
+                        raise ValueError("multipart part could not be decoded")
+                return
+            if not _stream_part_content(src, delim, None):
+                raise ValueError("malformed multipart upload")
     raise ValueError("multipart upload contains no file")
 
 
@@ -221,6 +345,8 @@ def run_preflight(payload):
             STATE.in_use = list(ids)
     with STATE.lock:
         STATE.last_result = public_result(result)
+        if result["ok"]:
+            STATE.last_success = STATE.last_result
     return (200 if result["ok"] else 422), result
 
 
@@ -229,7 +355,8 @@ def _compare_with_preflight(report, last):
 
     The bundle must reproduce exactly the section virtual addresses and
     post-relocation digests of that preflight (same host windows, same
-    module set, same order).
+    module set, same order).  Sections are compared in order, so modules
+    and sections that share names are still checked one by one.
     """
     if not last or not last.get("ok"):
         return None
@@ -245,18 +372,20 @@ def _compare_with_preflight(report, last):
     bundle_mods = [m["name"] for m in report.get("modules") or []]
     if prev_mods != bundle_mods:
         return False
-    expected = {
-        (row["module"], row["name"]): (row["vaddr"], row["digest"])
-        for row in last.get("sections") or []
-    }
-    for row in report.get("sections") or []:
-        key = (row["module"], row["section"])
-        if key not in expected:
+    prev_secs = last.get("sections") or []
+    rows = report.get("sections") or []
+    if len(prev_secs) != len(rows):
+        return False
+    for prev, row in zip(prev_secs, rows):
+        if (
+            prev.get("module") != row.get("module")
+            or prev.get("name") != row.get("section")
+            or prev.get("vaddr") != row.get("vaddr")
+            or prev.get("digest") != row.get("digest")
+            or not row.get("match")
+        ):
             return False
-        vaddr, digest = expected[key]
-        if row["vaddr"] != vaddr or row["digest"] != digest or not row.get("match"):
-            return False
-    return len(report.get("sections") or []) == len(expected)
+    return True
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -509,35 +638,54 @@ class Handler(BaseHTTPRequestHandler):
             },
         )
 
+    def _stream_request_body(self, path, length):
+        """Write the request body to path in small chunks (never in memory)."""
+        left = length
+        with open(path, "wb") as fh:
+            while left:
+                chunk = self.rfile.read(min(E.CHUNK, left))
+                if not chunk:
+                    raise ValueError("request body ended early")
+                fh.write(chunk)
+                left -= len(chunk)
+
     def _handle_bundle_verify(self):
         ctype = self.headers.get("Content-Type") or ""
         length = self._read_body()
-        raw = self.rfile.read(length)
-        if "multipart/form-data" in ctype:
-            raw = _extract_multipart_file(raw, ctype)
         tmpdir = tempfile.mkdtemp(prefix="gsb-bundle-")
-        path = os.path.join(tmpdir, "bundle.o")
-        with open(path, "wb") as fh:
-            fh.write(raw)
         try:
-            report = P.verify_bundle(path)
-        except E.PackError as exc:
-            self._send_json(
-                422, {"ok": False, "errors": [exc.as_dict()], "mismatches": []}
-            )
-            return
+            body_path = os.path.join(tmpdir, "body.bin")
+            self._stream_request_body(body_path, length)
+            path = body_path
+            if "multipart/form-data" in ctype:
+                boundary = _multipart_boundary(ctype)
+                if boundary is None:
+                    raise ValueError("malformed multipart upload")
+                path = os.path.join(tmpdir, "bundle.o")
+                _extract_multipart_file(body_path, boundary, path)
+                try:
+                    os.unlink(body_path)
+                except OSError:
+                    pass
+            try:
+                report = P.verify_bundle(path)
+            except E.PackError as exc:
+                self._send_json(
+                    422, {"ok": False, "errors": [exc.as_dict()], "mismatches": []}
+                )
+                return
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
         with STATE.lock:
-            last = STATE.last_result
+            # compare against the most recent *successful* preflight; a
+            # later rejected attempt (bad magic, ...) must not erase it.
+            last = STATE.last_success
         report["preflight"] = last
         report["preflight_match"] = _compare_with_preflight(report, last)
-        if report["preflight_match"] is False:
-            report["ok"] = False
-            report.setdefault("mismatches", []).append(
-                {
-                    "reason": "bundle section addresses/digests differ from the "
-                    "last successful preflight against the same host"
-                }
-            )
+        report["self_consistent"] = bool(report.get("ok"))
+        report["accepted"] = bool(
+            report.get("ok") and report["preflight_match"] is not False
+        )
         self._send_json(200, report)
 
     def _handle_pack(self, result, payload):
