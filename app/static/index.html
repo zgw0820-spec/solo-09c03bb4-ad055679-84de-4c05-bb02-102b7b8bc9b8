@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GSB Packer · 热补丁模块并包预检</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<header>
+  <h1>GSB Packer</h1>
+  <p class="sub">内核热补丁多模块并包 · 宿主内存窗预检 · 符号仲裁 · SHT_RELA 解算</p>
+  <span id="health" class="pill">ready</span>
+</header>
+
+<main>
+  <section class="panel host">
+    <h2>1 · 宿主配置</h2>
+    <div class="grid4">
+      <label>代码窗起始 <input id="code-start" value="0xffffffff81000000" spellcheck="false"></label>
+      <label>代码窗结束 <input id="code-end" value="0xffffffff82000000" spellcheck="false"></label>
+      <label>数据窗起始 <input id="data-start" value="0xffffffff82000000" spellcheck="false"></label>
+      <label>数据窗结束 <input id="data-end" value="0xffffffff83000000" spellcheck="false"></label>
+    </div>
+    <label class="wide">宿主符号表（每行 <code>name=0xADDR</code>）
+      <textarea id="host-symbols" rows="4" spellcheck="false">host_memcpy=0xffffffff81201000
+host_printk=0xffffffff81202000
+host_lock=0xffffffff82400000</textarea>
+    </label>
+    <div class="hint">虚址区间左闭右开；符号地址须落在宿主窗内，与模块强符号同名即冲突。</div>
+  </section>
+
+  <section class="panel">
+    <h2>2 · 模块选择 <span class="count" id="sel-count">0</span></h2>
+    <div class="two-col">
+      <div>
+        <h3>内置样本 / 已上传</h3>
+        <input type="file" id="upload" accept=".o">
+        <div id="catalog" class="catalog"></div>
+      </div>
+      <div>
+        <h3>并包顺序（按序排入）</h3>
+        <ol id="selection" class="selection"></ol>
+        <div class="hint">局部符号按模块隔离；强符号重名或撞宿主拒收；强盖弱；纯弱取首个模块；缺失外部符号报错。</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel actions">
+    <button id="preflight" class="primary">预检 Preflight</button>
+    <button id="pack" class="accent">打包并下载 Pack &amp; Download</button>
+    <label class="file-inline">重导入 bundle 校验
+      <input type="file" id="bundle" accept=".o">
+    </label>
+    <span id="status" class="status"></span>
+  </section>
+
+  <section id="summary" class="panel hidden">
+    <h2>3 · 结果</h2>
+    <div id="summary-body"></div>
+  </section>
+
+  <section id="errors-panel" class="panel hidden">
+    <h2>违规报告</h2>
+    <div class="hint">每条给出模块、文件内字节偏移与原因；进程保持存活，现有顺序与配置不变。</div>
+    <table id="errors"><thead><tr><th>模块</th><th>偏移</th><th>符号</th><th>类别</th><th>原因</th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="results" class="panel hidden">
+    <nav class="tabs">
+      <button data-tab="layout" class="on">节布局</button>
+      <button data-tab="symbols">符号虚址</button>
+      <button data-tab="relocs">重定位</button>
+      <button data-tab="digests">节摘要</button>
+      <button data-tab="bundle">Bundle 校验</button>
+    </nav>
+    <div class="tab" id="tab-layout">
+      <table id="layout"><thead><tr><th>#</th><th>模块</th><th>节</th><th>区</th><th>虚址</th><th>大小</th><th>类型</th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="tab hidden" id="tab-symbols">
+      <table id="symbols"><thead><tr><th>模块</th><th>符号</th><th>绑定</th><th>节</th><th>值</th><th>虚址</th><th>来源</th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="tab hidden" id="tab-relocs">
+      <table id="relocs"><thead><tr><th>模块</th><th>节</th><th>类型</th><th>偏移</th><th>符号</th><th>加数</th><th>P</th><th>结果/状态</th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="tab hidden" id="tab-digests">
+      <table id="digests"><thead><tr><th>模块</th><th>节</th><th>虚址</th><th>大小</th><th>SHA-256</th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="tab hidden" id="tab-bundle">
+      <div id="bundle-body" class="hint">打包下载后选择 bundle .o 重导入，对同一宿主比对符号虚址与节摘要。</div>
+    </div>
+  </section>
+</main>
+<footer>GSB · streaming ELF64 reader · no build step · Docker Compose ready</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>
